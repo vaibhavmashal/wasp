@@ -1,18 +1,7 @@
-{-# LANGUAGE FlexibleInstances #-}
-
+-- | The prompter that asks through the terminal. Only "Wasp.Cli.Console" uses
+-- it, when it builds the console.
 module Wasp.Cli.Console.Internal.TerminalPrompter
-  ( InteractiveTerminal,
-    getInteractiveTerminal,
-    isPromptInputEOF,
-    askForInput,
-    askToChoose,
-    askForRequiredInput,
-    tryGettingConfirmation,
-    askForConfirmation,
-    tryGettingConfirmationWithTimeout,
-    IsOption (..),
-    ConfirmationError (..),
-    Option (..),
+  ( makeTerminalPrompter,
   )
 where
 
@@ -20,79 +9,37 @@ import Control.Applicative ((<|>))
 import Data.Char (toLower)
 import Data.Foldable (find)
 import Data.Function ((&))
-import Data.Functor ((<&>))
 import Data.List (intercalate)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import qualified Data.List.NonEmpty as NE
-import Data.Maybe (fromMaybe)
 import qualified Data.Text as T
-import System.IO (Handle, hFlush, hGetLine, hIsTerminalDevice, hPutStr, hPutStrLn, stdin, stdout)
-import System.IO.Error (ioeGetHandle, isEOFError)
-import System.Timeout (timeout)
 import Text.Read (readMaybe)
+import qualified Wasp.Cli.Console.Internal.Terminal as Terminal
+import Wasp.Cli.Console.Prompter (IsOption (..), Prompter (Prompter))
+import qualified Wasp.Cli.Console.Prompter as Prompter
 import qualified Wasp.Util.TextStyle as TextStyle
 
--- This is the only way to get an interactive terminal.
--- The caller can decide what to do if they can't get one: fail with a way to
--- pass the answers as arguments, skip the question, etc.
-getInteractiveTerminal :: IO (Maybe InteractiveTerminal)
-getInteractiveTerminal = do
-  isTerminal <- hIsTerminalDevice stdioTerminal.inputHandle
-  return $
-    if isTerminal
-      -- If you change the terminal here, change it in `isPromptInputEOF` too.
-      then Just stdioTerminal
-      else Nothing
+makeTerminalPrompter :: Prompter
+makeTerminalPrompter =
+  Prompter
+    { Prompter.askForInput = askForInput interactiveTerminal,
+      Prompter.askForRequiredInput = askForRequiredInput interactiveTerminal,
+      Prompter.askForConfirmation = askForConfirmation interactiveTerminal,
+      Prompter.askToChoose = askToChoose interactiveTerminal
+    }
+  where
+    interactiveTerminal =
+      InteractiveTerminal
+        { write = Terminal.writePrompt,
+          readLine = Terminal.readLine
+        }
 
--- | True for an error caused by the user ending an input (Ctrl+D) while a
--- prompt is waiting for an answer.
-isPromptInputEOF :: IOError -> Bool
--- If you change the terminal here, change it in `getInteractiveTerminal` too.
-isPromptInputEOF e = isEOFError e && ioeGetHandle e == Just stdioTerminal.inputHandle
-
-{-
-  Why are we doing this?
-  Using a list of Strings for options results in the Strings being wrapped in quotes
-  when printed.
-
-  What we want to avoid:
-    Choose an option:
-    - "one"
-    - "two"
-
-  What we want:
-    Choose an option:
-    - one
-    - two
-
-  We want to avoid this so users can type the name of the option when answering
-  without having to type the quotes as well.
-
-  We introduced the IsOption class to get different "show" behavior for Strings and other
-  types. If we are using something other then String, an instance of IsOption needs to be defined,
-  but for Strings it just returns the String itself.
--}
-class IsOption o where
-  showOption :: o -> String
-  showOptionDescription :: o -> Maybe String
-
-instance IsOption [Char] where
-  showOption = id
-  showOptionDescription = const Nothing
-
-data Option o = Option
-  { oDisplayName :: !String,
-    oDescription :: !(Maybe String),
-    oValue :: !o
-  }
-
-instance IsOption (Option o) where
-  showOption = oDisplayName
-  showOptionDescription = oDescription
-
+-- | What the questions below need from the terminal.
 data InteractiveTerminal = InteractiveTerminal
-  { inputHandle :: Handle,
-    outputHandle :: Handle
+  { write :: String -> IO (),
+    -- | Reaching the end of the input while waiting for an answer (Ctrl+D)
+    -- throws an error.
+    readLine :: IO String
   }
 
 askForRequiredInput :: InteractiveTerminal -> String -> IO String
@@ -107,8 +54,8 @@ askForConfirmation terminal question = do
 askToChoose :: forall o. (IsOption o) => InteractiveTerminal -> String -> NonEmpty o -> IO o
 askToChoose _ _ (singleOption :| []) = return singleOption
 askToChoose terminal question options = do
-  hPutStrLn terminal.outputHandle $ TextStyle.applyStyles [TextStyle.Bold] question
-  hPutStrLn terminal.outputHandle showIndexedOptions
+  terminal.write $ TextStyle.applyStyles [TextStyle.Bold] question <> "\n"
+  terminal.write $ showIndexedOptions <> "\n"
   answer <- prompt terminal
   getOptionMatchingAnswer answer & maybe printErrorAndAskAgain return
   where
@@ -128,7 +75,7 @@ askToChoose terminal question options = do
 
     printErrorAndAskAgain :: IO o
     printErrorAndAskAgain = do
-      hPutStrLn terminal.outputHandle $ TextStyle.applyStyles [TextStyle.Red] "Invalid selection. Type the name or the index of the option."
+      terminal.write $ TextStyle.applyStyles [TextStyle.Red] "Invalid selection. Type the name or the index of the option." <> "\n"
       askToChoose terminal question options
 
     showIndexedOptions :: String
@@ -164,24 +111,8 @@ askToChoose terminal question options = do
 
 askForInput :: InteractiveTerminal -> String -> IO String
 askForInput terminal question = do
-  hPutStr terminal.outputHandle $ TextStyle.applyStyles [TextStyle.Bold] question
+  terminal.write $ TextStyle.applyStyles [TextStyle.Bold] question
   prompt terminal
-
-tryGettingConfirmation :: InteractiveTerminal -> String -> String -> IO (Either ConfirmationError ())
-tryGettingConfirmation terminal message requiredAnswer =
-  askForInput terminal message <&> \actualAnswer ->
-    if actualAnswer == requiredAnswer
-      then Right ()
-      else Left $ WrongAnswer actualAnswer
-
-tryGettingConfirmationWithTimeout :: InteractiveTerminal -> String -> String -> Int -> IO (Either ConfirmationError ())
-tryGettingConfirmationWithTimeout terminal message requiredAnswer timeoutSeconds =
-  timeout timeoutMicroseconds (tryGettingConfirmation terminal message requiredAnswer)
-    <&> fromMaybe (Left Timeout)
-  where
-    timeoutMicroseconds = timeoutSeconds * 10 ^ (6 :: Int)
-
-data ConfirmationError = Timeout | WrongAnswer String
 
 repeatIfNull :: (Foldable t) => InteractiveTerminal -> IO (t a) -> IO (t a)
 repeatIfNull terminal action = repeatUntil terminal null "This field cannot be empty." action
@@ -191,23 +122,12 @@ repeatUntil terminal predicate errorMessage action = do
   result <- action
   if predicate result
     then do
-      hPutStrLn terminal.outputHandle $ TextStyle.applyStyles [TextStyle.Red] errorMessage
+      terminal.write $ TextStyle.applyStyles [TextStyle.Red] errorMessage <> "\n"
       repeatUntil terminal predicate errorMessage action
     else return result
 
--- | Prompts for the user's answer and reads it.. Reaching the end of input
--- while waiting for an answer (Ctrl+D) throws an error 'isPromptInputEOF'
--- recognizes.
+-- | Prompts for the user's answer and reads it.
 prompt :: InteractiveTerminal -> IO String
 prompt terminal = do
-  putStrFlush terminal $ TextStyle.applyStyles [TextStyle.Yellow] " ▸ "
-  T.unpack . T.strip . T.pack <$> hGetLine terminal.inputHandle
-
--- Explicit flush ensures prompt messages are printed immediately on all systems.
-putStrFlush :: InteractiveTerminal -> String -> IO ()
-putStrFlush terminal msg = do
-  hPutStr terminal.outputHandle msg
-  hFlush terminal.outputHandle
-
-stdioTerminal :: InteractiveTerminal
-stdioTerminal = InteractiveTerminal {inputHandle = stdin, outputHandle = stdout}
+  terminal.write $ TextStyle.applyStyles [TextStyle.Yellow] " ▸ "
+  T.unpack . T.strip . T.pack <$> terminal.readLine
